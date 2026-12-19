@@ -186,10 +186,21 @@ class SSEStreamParser:
 
         # BATCH operation: val is a list of nested patch dicts
         if op == "BATCH" and isinstance(val, list):
+            parent_path = effective_path.rstrip("/")
             for item in val:
                 if isinstance(item, dict) and "v" in item:
+                    child_path = item.get("p")
+                    if (
+                        isinstance(child_path, str)
+                        and parent_path
+                        and not child_path.startswith("response/")
+                        and child_path != "response"
+                    ):
+                        resolved_path: str | None = f"{parent_path}/{child_path.lstrip('/')}"
+                    else:
+                        resolved_path = child_path
                     self._apply_patch(
-                        path=item.get("p"),
+                        path=resolved_path,
                         op=item.get("o"),
                         val=item["v"],
                         text_parts=text_parts,
@@ -226,18 +237,21 @@ class SSEStreamParser:
             search_results.extend(_parse_search_results(val))
             return
 
-        # Status & token usage patches
-        if effective_path == "response/status":
+        # Status & token usage patches (both absolute and relative paths)
+        if effective_path in ("response/status", "status"):
             if isinstance(val, str):
                 self.status = val
             return
 
-        if effective_path == "response/accumulated_token_usage":
+        if effective_path in ("response/accumulated_token_usage", "accumulated_token_usage"):
             if isinstance(val, (int, float)):
                 self.token_usage = int(val)
             return
 
-        if effective_path.endswith("/elapsed_secs") or effective_path.endswith("/status"):
+        if (
+            effective_path in ("elapsed_secs", "ban_edit", "ban_regenerate", "quasi_status")
+            or effective_path.endswith(("/elapsed_secs", "/status", "/quasi_status"))
+        ):
             return
 
         # Indexed fragment content patch: response/fragments/<idx>/content

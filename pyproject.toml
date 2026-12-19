@@ -1,6 +1,6 @@
 [project]
 name = "opendeep"
-version = "1.0.0"
+version = "1.0.1"
 description = "A lightweight, unofficial Python client and CLI for free DeepSeek web API access."
 readme = "README.md"
 license = { text = "MIT" }

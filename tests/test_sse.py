@@ -101,3 +101,26 @@ def test_parse_openai_compatible_delta_and_malformed_json() -> None:
     assert c2 is not None
     assert c2.text == "wer"
     assert c2.status == "STOP"
+
+
+def test_batch_relative_status_does_not_leak_into_text() -> None:
+    parser = SSEStreamParser()
+    lines = [
+        _sse({"v": {"response": {"message_id": 5, "fragments": [{"type": "RESPONSE", "content": "Hello."}]}}}),
+        _sse(
+            {
+                "p": "response",
+                "o": "BATCH",
+                "v": [
+                    {"p": "status", "v": "FINISHED"},
+                    {"p": "accumulated_token_usage", "v": 77},
+                    {"p": "quasi_status", "v": "FINISHED"},
+                ],
+            }
+        ),
+        _sse({"p": "status", "v": "FINISHED"}),
+    ]
+    chunks = [c for line in lines if (c := parser.feed_line(line)) is not None]
+    assert "".join(c.text for c in chunks) == "Hello."
+    assert parser.status == "FINISHED"
+    assert parser.token_usage == 77
