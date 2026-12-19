@@ -11,6 +11,23 @@ from .types import SearchResult, StreamChunk
 _FRAGMENT_CONTENT_RE = re.compile(r"^response/fragments/(-?\d+)/content$")
 _FRAGMENT_RESULTS_RE = re.compile(r"^response/fragments/(-?\d+)/results$")
 
+# SSE event names whose payloads carry session metadata rather than assistant text.
+_NON_CONTENT_EVENTS = frozenset({"title", "update_session", "finish", "close", "error"})
+
+# Explicit whitelist of patch paths that carry assistant or reasoning text.
+_CONTENT_PATHS = frozenset(
+    {
+        "response/content",
+        "content",
+        "response/thinking_content",
+        "thinking_content",
+    }
+)
+
+
+def _is_content_path(path: str) -> bool:
+    return path in _CONTENT_PATHS or bool(_FRAGMENT_CONTENT_RE.match(path))
+
 
 def _parse_search_results(raw_results: Any) -> list[SearchResult]:
     """Convert raw DeepSeek search citation dicts into ``SearchResult`` objects."""
@@ -40,7 +57,7 @@ class SSEStreamParser:
 
     Supports:
     - DeepSeek v0 JSON-patch frames (``p`` path, ``o`` operation: ``SET``/``APPEND``/``BATCH``,
-      ``v`` value)
+      ``v`` value) including relative paths inside ``BATCH`` arrays
     - Fragment lists (``THINK``, ``RESPONSE``, ``SEARCH`` with web citations)
     - Shorthand continuation frames where ``p`` is omitted
     - OpenAI-compatible ``choices[0].delta`` frames
@@ -61,6 +78,8 @@ class SSEStreamParser:
         line = raw_line.decode("utf-8", errors="replace") if isinstance(raw_line, bytes) else raw_line
         line = line.strip()
         if not line:
+            # Per the SSE spec, a blank line dispatches and resets the current event type.
+            self.current_event = None
             return None
 
         if line.startswith("event:"):
@@ -71,6 +90,9 @@ class SSEStreamParser:
 
         if not line.startswith("data:"):
             return None
+
+        event_name = self.current_event
+        self.current_event = None
 
         raw_data = line[5:].strip()
         if not raw_data:
@@ -85,6 +107,11 @@ class SSEStreamParser:
             return None
 
         if not isinstance(data, dict):
+            return None
+
+        if event_name in _NON_CONTENT_EVENTS:
+            if "response_message_id" in data and data["response_message_id"] is not None:
+                self.message_id = int(data["response_message_id"])
             return None
 
         return self._process_payload(data)
@@ -179,10 +206,13 @@ class SSEStreamParser:
         thinking_parts: list[str],
         search_results: list[SearchResult],
     ) -> None:
-        if path is not None:
-            self.current_patch_target = path
+        effective_path = path if path is not None else self.current_patch_target
 
-        effective_path = self.current_patch_target
+        # Only update the sticky continuation target for content/fragment paths so
+        # metadata patches (e.g. status, elapsed_secs) never clobber subsequent
+        # shorthand continuation frames where ``p`` is omitted.
+        if path is not None and (_is_content_path(path) or path == "response/fragments"):
+            self.current_patch_target = path
 
         # BATCH operation: val is a list of nested patch dicts
         if op == "BATCH" and isinstance(val, list):
@@ -226,7 +256,7 @@ class SSEStreamParser:
             return
 
         # Fragment list append/set
-        if isinstance(val, list) and effective_path == "response/fragments":
+        if isinstance(val, list) and effective_path in ("response/fragments", "fragments"):
             for frag in val:
                 if isinstance(frag, dict):
                     self._consume_fragment(frag, text_parts, thinking_parts, search_results)
@@ -248,12 +278,6 @@ class SSEStreamParser:
                 self.token_usage = int(val)
             return
 
-        if (
-            effective_path in ("elapsed_secs", "ban_edit", "ban_regenerate", "quasi_status")
-            or effective_path.endswith(("/elapsed_secs", "/status", "/quasi_status"))
-        ):
-            return
-
         # Indexed fragment content patch: response/fragments/<idx>/content
         frag_match = _FRAGMENT_CONTENT_RE.match(effective_path)
         if frag_match and isinstance(val, str):
@@ -265,8 +289,14 @@ class SSEStreamParser:
                 text_parts.append(val)
             return
 
-        # Plain string continuation patch
+        # Plain string content patch — whitelisted so unknown metadata fields never leak.
         if isinstance(val, str):
+            is_shorthand = path is None and self.current_patch_target in (
+                *_CONTENT_PATHS,
+                "response/fragments",
+            )
+            if not (is_shorthand or effective_path in _CONTENT_PATHS):
+                return
             if self.current_fragment_type == "SEARCH":
                 return
             if self.current_fragment_type == "THINK" or "thinking" in effective_path:

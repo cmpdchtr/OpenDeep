@@ -179,6 +179,31 @@ class _BaseModel:
         )
 
     @staticmethod
+    def _safe_json(
+        response: Any,
+        *,
+        context: str = "API request",
+        error_cls: type[APIError] = APIError,
+    ) -> dict[str, Any]:
+        try:
+            parsed = response.json()
+        except Exception as exc:
+            body = getattr(response, "text", "") or ""
+            raise error_cls(
+                f"{context} returned invalid JSON: {body[:300]}",
+                status_code=getattr(response, "status_code", None),
+                response_body=body,
+            ) from exc
+        if not isinstance(parsed, dict):
+            body = getattr(response, "text", "") or ""
+            raise error_cls(
+                f"{context} returned unexpected JSON payload: {body[:300]}",
+                status_code=getattr(response, "status_code", None),
+                response_body=body,
+            )
+        return parsed
+
+    @staticmethod
     def _unwrap_biz_data(
         payload: dict[str, Any],
         *,
@@ -379,6 +404,8 @@ class GenerativeModel(_BaseModel):
 
             if not (200 <= status < 300):
                 body = getattr(response, "text", "") or ""
+                if hasattr(response, "close"):
+                    response.close()
                 self._raise_for_http_status(status, body, context=context)
 
             return response
@@ -395,8 +422,9 @@ class GenerativeModel(_BaseModel):
             json_body={"character_id": None},
             context="Create chat session",
         )
+        payload = self._safe_json(response, context="Create chat session", error_cls=SessionError)
         biz_data = self._unwrap_biz_data(
-            response.json(), context="Create chat session", error_cls=SessionError
+            payload, context="Create chat session", error_cls=SessionError
         )
         return self._extract_session_id(biz_data, response.text)
 
@@ -409,7 +437,8 @@ class GenerativeModel(_BaseModel):
             json_body={"target_path": target_path},
             context="Create PoW challenge",
         )
-        biz_data = self._unwrap_biz_data(pow_resp.json(), context="Create PoW challenge")
+        payload = self._safe_json(pow_resp, context="Create PoW challenge")
+        biz_data = self._unwrap_biz_data(payload, context="Create PoW challenge")
         challenge = biz_data.get("challenge") if isinstance(biz_data, dict) else None
         if not isinstance(challenge, dict):
             raise PoWError(f"Invalid PoW challenge response: {pow_resp.text[:300]}")
@@ -426,8 +455,9 @@ class GenerativeModel(_BaseModel):
             params={"count": count},
             context="List chat sessions",
         )
+        payload = self._safe_json(response, context="List chat sessions", error_cls=SessionError)
         biz_data = self._unwrap_biz_data(
-            response.json(), context="List chat sessions", error_cls=SessionError
+            payload, context="List chat sessions", error_cls=SessionError
         )
         return self._parse_session_list(biz_data)
 
@@ -441,8 +471,9 @@ class GenerativeModel(_BaseModel):
             json_body={"chat_session_id": session_id},
             context="Delete chat session",
         )
+        payload = self._safe_json(response, context="Delete chat session", error_cls=SessionError)
         self._unwrap_biz_data(
-            response.json(), context="Delete chat session", error_cls=SessionError
+            payload, context="Delete chat session", error_cls=SessionError
         )
 
     def delete_all_sessions(self) -> None:
@@ -455,8 +486,9 @@ class GenerativeModel(_BaseModel):
             json_body={},
             context="Delete all chat sessions",
         )
+        payload = self._safe_json(response, context="Delete all chat sessions", error_cls=SessionError)
         self._unwrap_biz_data(
-            response.json(), context="Delete all chat sessions", error_cls=SessionError
+            payload, context="Delete all chat sessions", error_cls=SessionError
         )
 
     def rename_session(self, session_id: str, title: str) -> None:
@@ -469,8 +501,9 @@ class GenerativeModel(_BaseModel):
             json_body={"chat_session_id": session_id, "title": title},
             context="Rename chat session",
         )
+        payload = self._safe_json(response, context="Rename chat session", error_cls=SessionError)
         self._unwrap_biz_data(
-            response.json(), context="Rename chat session", error_cls=SessionError
+            payload, context="Rename chat session", error_cls=SessionError
         )
 
     def get_session_history(self, session_id: str) -> list[ChatMessage]:
@@ -483,8 +516,9 @@ class GenerativeModel(_BaseModel):
             params={"chat_session_id": session_id},
             context="Fetch session history",
         )
+        payload = self._safe_json(response, context="Fetch session history", error_cls=SessionError)
         biz_data = self._unwrap_biz_data(
-            response.json(), context="Fetch session history", error_cls=SessionError
+            payload, context="Fetch session history", error_cls=SessionError
         )
         return self._parse_history_messages(biz_data)
 
@@ -556,11 +590,10 @@ class ChatSession:
         self._system_sent = bool(session_id)
         self.history: list[ChatMessage] = []
 
-    def _prepare_prompt(self, prompt: str) -> str:
+    def _prepare_prompt(self, prompt: str) -> tuple[str, bool]:
         if self.system_instruction and not self._system_sent:
-            self._system_sent = True
-            return f"{self.system_instruction}\n\n{prompt}"
-        return prompt
+            return f"{self.system_instruction}\n\n{prompt}", True
+        return prompt, False
 
     def send_message_stream(
         self,
@@ -570,7 +603,7 @@ class ChatSession:
         search_enabled: bool | None = None,
     ) -> Iterator[StreamChunk]:
         """Send a message and yield incremental :class:`StreamChunk` objects."""
-        effective_prompt = self._prepare_prompt(prompt)
+        effective_prompt, included_system = self._prepare_prompt(prompt)
         use_thinking = self.thinking_enabled if thinking_enabled is None else thinking_enabled
         use_search = self.search_enabled if search_enabled is None else search_enabled
 
@@ -597,15 +630,22 @@ class ChatSession:
         content_type = response.headers.get("Content-Type", "")
         if "text/event-stream" not in content_type:
             try:
-                error_body = response.content.decode("utf-8", errors="replace")
-            except Exception:
-                error_body = "\n".join(
-                    line.decode("utf-8", errors="replace") if isinstance(line, bytes) else str(line)
-                    for line in response.iter_lines()
+                try:
+                    error_body = response.content.decode("utf-8", errors="replace")
+                except Exception:
+                    error_body = "\n".join(
+                        line.decode("utf-8", errors="replace") if isinstance(line, bytes) else str(line)
+                        for line in response.iter_lines()
+                    )
+                raise StreamError(
+                    f"Unexpected Content-Type received: {content_type!r}. Body: {error_body[:500]}"
                 )
-            raise StreamError(
-                f"Unexpected Content-Type received: {content_type!r}. Body: {error_body[:500]}"
-            )
+            finally:
+                if hasattr(response, "close"):
+                    response.close()
+
+        if included_system:
+            self._system_sent = True
 
         self.history.append(ChatMessage(role="user", content=prompt))
 
@@ -613,6 +653,7 @@ class ChatSession:
         text_parts: list[str] = []
         thinking_parts: list[str] = []
         all_search_results: list[SearchResult] = []
+        failed = False
 
         try:
             for line in response.iter_lines():
@@ -628,20 +669,26 @@ class ChatSession:
                 if chunk.search_results:
                     all_search_results.extend(chunk.search_results)
                 yield chunk
+        except BaseException:
+            failed = True
+            raise
         finally:
             if hasattr(response, "close"):
                 response.close()
             if parser.message_id is not None:
                 self.parent_message_id = parser.message_id
-            self.history.append(
-                ChatMessage(
-                    role="assistant",
-                    content="".join(text_parts),
-                    thinking="".join(thinking_parts),
-                    message_id=self.parent_message_id,
-                    search_results=all_search_results,
+            if not failed or text_parts or thinking_parts:
+                self.history.append(
+                    ChatMessage(
+                        role="assistant",
+                        content="".join(text_parts),
+                        thinking="".join(thinking_parts),
+                        message_id=self.parent_message_id,
+                        search_results=all_search_results,
+                    )
                 )
-            )
+            elif self.history and self.history[-1].role == "user":
+                self.history.pop()
 
     def send_message(
         self,
@@ -808,7 +855,18 @@ class AsyncGenerativeModel(_BaseModel):
                 continue
 
             if not (200 <= status < 300):
-                body = getattr(response, "text", "") or ""
+                body = ""
+                if stream and hasattr(response, "atext"):
+                    try:
+                        body = await response.atext()
+                    except Exception:
+                        body = getattr(response, "text", "") or ""
+                else:
+                    body = getattr(response, "text", "") or ""
+                if hasattr(response, "aclose"):
+                    await response.aclose()
+                elif hasattr(response, "close"):
+                    response.close()
                 self._raise_for_http_status(status, body, context=context)
 
             return response
@@ -824,8 +882,9 @@ class AsyncGenerativeModel(_BaseModel):
             json_body={"character_id": None},
             context="Create chat session",
         )
+        payload = self._safe_json(response, context="Create chat session", error_cls=SessionError)
         biz_data = self._unwrap_biz_data(
-            response.json(), context="Create chat session", error_cls=SessionError
+            payload, context="Create chat session", error_cls=SessionError
         )
         return self._extract_session_id(biz_data, response.text)
 
@@ -839,7 +898,8 @@ class AsyncGenerativeModel(_BaseModel):
             json_body={"target_path": target_path},
             context="Create PoW challenge",
         )
-        biz_data = self._unwrap_biz_data(pow_resp.json(), context="Create PoW challenge")
+        payload = self._safe_json(pow_resp, context="Create PoW challenge")
+        biz_data = self._unwrap_biz_data(payload, context="Create PoW challenge")
         challenge = biz_data.get("challenge") if isinstance(biz_data, dict) else None
         if not isinstance(challenge, dict):
             raise PoWError(f"Invalid PoW challenge response: {pow_resp.text[:300]}")
@@ -856,8 +916,9 @@ class AsyncGenerativeModel(_BaseModel):
             params={"count": count},
             context="List chat sessions",
         )
+        payload = self._safe_json(response, context="List chat sessions", error_cls=SessionError)
         biz_data = self._unwrap_biz_data(
-            response.json(), context="List chat sessions", error_cls=SessionError
+            payload, context="List chat sessions", error_cls=SessionError
         )
         return self._parse_session_list(biz_data)
 
@@ -871,8 +932,9 @@ class AsyncGenerativeModel(_BaseModel):
             json_body={"chat_session_id": session_id},
             context="Delete chat session",
         )
+        payload = self._safe_json(response, context="Delete chat session", error_cls=SessionError)
         self._unwrap_biz_data(
-            response.json(), context="Delete chat session", error_cls=SessionError
+            payload, context="Delete chat session", error_cls=SessionError
         )
 
     async def delete_all_sessions(self) -> None:
@@ -885,8 +947,9 @@ class AsyncGenerativeModel(_BaseModel):
             json_body={},
             context="Delete all chat sessions",
         )
+        payload = self._safe_json(response, context="Delete all chat sessions", error_cls=SessionError)
         self._unwrap_biz_data(
-            response.json(), context="Delete all chat sessions", error_cls=SessionError
+            payload, context="Delete all chat sessions", error_cls=SessionError
         )
 
     async def rename_session(self, session_id: str, title: str) -> None:
@@ -899,8 +962,9 @@ class AsyncGenerativeModel(_BaseModel):
             json_body={"chat_session_id": session_id, "title": title},
             context="Rename chat session",
         )
+        payload = self._safe_json(response, context="Rename chat session", error_cls=SessionError)
         self._unwrap_biz_data(
-            response.json(), context="Rename chat session", error_cls=SessionError
+            payload, context="Rename chat session", error_cls=SessionError
         )
 
     async def get_session_history(self, session_id: str) -> list[ChatMessage]:
@@ -913,8 +977,9 @@ class AsyncGenerativeModel(_BaseModel):
             params={"chat_session_id": session_id},
             context="Fetch session history",
         )
+        payload = self._safe_json(response, context="Fetch session history", error_cls=SessionError)
         biz_data = self._unwrap_biz_data(
-            response.json(), context="Fetch session history", error_cls=SessionError
+            payload, context="Fetch session history", error_cls=SessionError
         )
         return self._parse_history_messages(biz_data)
 
@@ -992,11 +1057,10 @@ class AsyncChatSession:
             self.chat_session_id = await self.model._create_session()
         return self.chat_session_id
 
-    def _prepare_prompt(self, prompt: str) -> str:
+    def _prepare_prompt(self, prompt: str) -> tuple[str, bool]:
         if self.system_instruction and not self._system_sent:
-            self._system_sent = True
-            return f"{self.system_instruction}\n\n{prompt}"
-        return prompt
+            return f"{self.system_instruction}\n\n{prompt}", True
+        return prompt, False
 
     async def send_message_stream(
         self,
@@ -1007,7 +1071,7 @@ class AsyncChatSession:
     ) -> AsyncIterator[StreamChunk]:
         """Send a message and yield incremental :class:`StreamChunk` objects asynchronously."""
         session_id = await self._init_session()
-        effective_prompt = self._prepare_prompt(prompt)
+        effective_prompt, included_system = self._prepare_prompt(prompt)
         use_thinking = self.thinking_enabled if thinking_enabled is None else thinking_enabled
         use_search = self.search_enabled if search_enabled is None else search_enabled
 
@@ -1034,16 +1098,25 @@ class AsyncChatSession:
         content_type = response.headers.get("Content-Type", "")
         if "text/event-stream" not in content_type:
             try:
-                error_body = response.content.decode("utf-8", errors="replace")
-            except Exception:
-                lines = [
-                    line.decode("utf-8", errors="replace") if isinstance(line, bytes) else str(line)
-                    async for line in response.aiter_lines()
-                ]
-                error_body = "\n".join(lines)
-            raise StreamError(
-                f"Unexpected Content-Type received: {content_type!r}. Body: {error_body[:500]}"
-            )
+                try:
+                    error_body = response.content.decode("utf-8", errors="replace")
+                except Exception:
+                    lines = [
+                        line.decode("utf-8", errors="replace") if isinstance(line, bytes) else str(line)
+                        async for line in response.aiter_lines()
+                    ]
+                    error_body = "\n".join(lines)
+                raise StreamError(
+                    f"Unexpected Content-Type received: {content_type!r}. Body: {error_body[:500]}"
+                )
+            finally:
+                if hasattr(response, "aclose"):
+                    await response.aclose()
+                elif hasattr(response, "close"):
+                    response.close()
+
+        if included_system:
+            self._system_sent = True
 
         self.history.append(ChatMessage(role="user", content=prompt))
 
@@ -1051,6 +1124,7 @@ class AsyncChatSession:
         text_parts: list[str] = []
         thinking_parts: list[str] = []
         all_search_results: list[SearchResult] = []
+        failed = False
 
         try:
             async for line in response.aiter_lines():
@@ -1066,6 +1140,9 @@ class AsyncChatSession:
                 if chunk.search_results:
                     all_search_results.extend(chunk.search_results)
                 yield chunk
+        except BaseException:
+            failed = True
+            raise
         finally:
             if hasattr(response, "aclose"):
                 await response.aclose()
@@ -1073,15 +1150,18 @@ class AsyncChatSession:
                 response.close()
             if parser.message_id is not None:
                 self.parent_message_id = parser.message_id
-            self.history.append(
-                ChatMessage(
-                    role="assistant",
-                    content="".join(text_parts),
-                    thinking="".join(thinking_parts),
-                    message_id=self.parent_message_id,
-                    search_results=all_search_results,
+            if not failed or text_parts or thinking_parts:
+                self.history.append(
+                    ChatMessage(
+                        role="assistant",
+                        content="".join(text_parts),
+                        thinking="".join(thinking_parts),
+                        message_id=self.parent_message_id,
+                        search_results=all_search_results,
+                    )
                 )
-            )
+            elif self.history and self.history[-1].role == "user":
+                self.history.pop()
 
     async def send_message(
         self,

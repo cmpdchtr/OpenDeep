@@ -124,3 +124,32 @@ def test_batch_relative_status_does_not_leak_into_text() -> None:
     assert "".join(c.text for c in chunks) == "Hello."
     assert parser.status == "FINISHED"
     assert parser.token_usage == 77
+
+
+def test_unknown_metadata_paths_and_title_event_never_leak() -> None:
+    parser = SSEStreamParser()
+    lines = [
+        b"event: title",
+        _sse({"p": "title", "v": "Auto Chat Title"}),
+        b"",
+        b"event: update_session",
+        _sse({"v": "should_be_ignored"}),
+        b"",
+        _sse({"v": {"response": {"message_id": 9, "fragments": [{"type": "RESPONSE", "content": "Hello"}]}}}),
+        _sse({"p": "response/model", "v": "deepseek-v4-flash"}),
+        _sse({"p": "response/tips", "v": "internal tip"}),
+        _sse({"p": "response/fragments/0/queries/0", "v": "search query"}),
+        _sse(
+            {
+                "p": "response",
+                "o": "BATCH",
+                "v": [{"p": "elapsed_secs", "v": 1.2}],
+            }
+        ),
+        # Shorthand continuation after metadata BATCH must still append to response text
+        _sse({"v": " world"}),
+        _sse({"p": "response", "o": "BATCH", "v": [{"p": "status", "v": "FINISHED"}]}),
+    ]
+    chunks = [c for line in lines if (c := parser.feed_line(line)) is not None]
+    assert "".join(c.text for c in chunks) == "Hello world"
+    assert parser.status == "FINISHED"

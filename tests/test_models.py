@@ -288,3 +288,72 @@ def test_cli_models_command(capsys: pytest.CaptureFixture[str]) -> None:
     out = capsys.readouterr().out
     assert "deepseek-v4-pro" in out
     assert "deepseek-instant" in out
+
+
+def test_non_json_response_raises_session_error() -> None:
+    class HtmlResponse(FakeResponse):
+        def json(self) -> dict[str, Any]:
+            raise ValueError("Not JSON")
+
+    with GenerativeModel("deepseek-chat") as model:
+        model.session.request = lambda *a, **k: HtmlResponse(status_code=200, text="<html>Cloudflare</html>")
+        with pytest.raises(opendeep.SessionError, match="invalid JSON"):
+            model._create_session()
+
+
+def test_system_instruction_preserved_if_first_turn_fails(monkeypatch: pytest.MonkeyPatch) -> None:
+    calls = 0
+
+    def fake_request(method: str, url: str, **kwargs: Any) -> FakeResponse:
+        nonlocal calls
+        if url.endswith("/chat_session/create"):
+            return FakeResponse(json_data={"code": 0, "data": {"biz_code": 0, "biz_data": {"id": "s-sys"}}})
+        if url.endswith("/chat/create_pow_challenge"):
+            calls += 1
+            if calls == 1:
+                return FakeResponse(status_code=500, text="boom")
+            return FakeResponse(
+                json_data={"code": 0, "data": {"biz_code": 0, "biz_data": {"challenge": {"a": 1}}}}
+            )
+        if url.endswith("/chat/completion"):
+            assert kwargs["json"]["prompt"] == "Be concise.\n\nHi"
+            return FakeResponse(content_type="text/event-stream", lines=_sample_sse_lines(text="OK"))
+        raise AssertionError(url)
+
+    fake_solver = MagicMock()
+    fake_solver.solve_challenge.return_value = "POW"
+    monkeypatch.setattr("opendeep.models.get_pow_solver", lambda: fake_solver)
+
+    with GenerativeModel("deepseek-chat", system_instruction="Be concise.", max_retries=0) as model:
+        model.session.request = fake_request
+        chat = model.start_chat()
+        with pytest.raises(opendeep.APIError):
+            chat.send_message("Hi")
+        assert chat.history == []
+
+        resp = chat.send_message("Hi")
+        assert resp.text == "OK"
+        assert len(chat.history) == 2
+
+
+def test_unexpected_content_type_closes_stream_response(monkeypatch: pytest.MonkeyPatch) -> None:
+    fake_solver = MagicMock()
+    fake_solver.solve_challenge.return_value = "POW"
+    monkeypatch.setattr("opendeep.models.get_pow_solver", lambda: fake_solver)
+
+    bad_resp = FakeResponse(content_type="text/html", text="<html>Blocked</html>")
+
+    def fake_request(method: str, url: str, **kwargs: Any) -> FakeResponse:
+        if url.endswith("/chat_session/create"):
+            return FakeResponse(json_data={"code": 0, "data": {"biz_code": 0, "biz_data": {"id": "s1"}}})
+        if url.endswith("/chat/create_pow_challenge"):
+            return FakeResponse(
+                json_data={"code": 0, "data": {"biz_code": 0, "biz_data": {"challenge": {"a": 1}}}}
+            )
+        return bad_resp
+
+    with GenerativeModel("deepseek-chat") as model:
+        model.session.request = fake_request
+        with pytest.raises(StreamError):
+            model.generate_content("hi")
+    assert bad_resp.closed is True
